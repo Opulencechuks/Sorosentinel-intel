@@ -1,7 +1,7 @@
 package main
 
 import (
-	"fmt"
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,31 +9,26 @@ import (
 )
 
 // runWordlint runs `go run ./cmd/wordlint` with the given arguments.
-// It returns the combined stdout+stderr output and the exit code.
+// It returns the stdout+stderr output and the exit code.
 func runWordlint(t *testing.T, args ...string) (string, int) {
 	t.Helper()
 	cmd := exec.Command("go", "run", "./cmd/wordlint", args...)
-	cmd.Stdout = &outputWriter{}
-	cmd.Stderr = &outputWriter{}
-	cmd.Run()
-	// exec.Command doesn't directly give exit code; use a helper.
-	// Actually let's just use the output and rely on t.Fatalf.
-	// Better approach: use cmd.ProcessState.ExitCode().
-	return cmd.Output(), cmd.ProcessState.ExitCode()
-}
-
-// outputWriter captures stdout/stderr.
-type outputWriter struct {
-	buf []byte
-}
-
-func (w *outputWriter) Write(p []byte) (int, error) {
-	w.buf = append(w.buf, p...)
-	return len(p), nil
-}
-
-func (w *outputWriter) String() string {
-	return string(w.buf)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	output := stdout.String() + stderr.String()
+	exitCode := 0
+	if err != nil {
+		exitCode = 1
+		// Try to get the actual exit code from the process error
+		if exitErr := err.(*exec.ExitError); exitErr != nil {
+			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok {
+				exitCode = ws.ExitStatus()
+			}
+		}
+	}
+	return output, exitCode
 }
 
 func TestWordlintCleanFileExitsZero(t *testing.T) {
@@ -78,9 +73,10 @@ attribution: a_v1
 	}
 }
 
-func TestWordlintBlockedTermFails(t *testing.T) {
+func TestWordlintBlockedTermFailsWithLineNumber(t *testing.T) {
 	// Create a temp directory with a blocklist containing a blocked term,
 	// and a template/text that includes that term.
+	// This test uses -docs to verify line number output in stderr.
 	tmpDir := t.TempDir()
 
 	// Write a blocklist with "scam" as a blocked term.
@@ -112,16 +108,28 @@ attribution: a_v1
 		t.Fatal(err)
 	}
 
-	out, exit := runWordlint(t, "-dir", tmpDir)
-	if exit == 0 {
-		t.Fatalf("wordlint -dir blocked-dir exited 0; expected non-zero; output: %s", out)
+	// Also create a markdown doc with the blocked term in it.
+	mdDir := filepath.Join(tmpDir, "docs")
+	os.MkdirAll(mdDir, 0755)
+	mdFile := filepath.Join(mdDir, "sample.md")
+	if err := os.WriteFile(mdFile, []byte("Title\nThis scam observed {as_of}.\n"), 0644); err != nil {
+		t.Fatal(err)
 	}
-	// The output should mention "blocked terms: scam" and include a line number.
+
+	out, exit := runWordlint(t, "-dir", tmpDir, "-docs", mdDir)
+	if exit == 0 {
+		t.Fatalf("wordlint -dir blocked-dir -docs exited 0; expected non-zero; output: %s", out)
+	}
+	// The output should mention "blocked terms" and include a line number.
 	if !contains(out, "blocked terms") {
 		t.Fatalf("expected 'blocked terms' in output, got: %s", out)
 	}
-	// Line number format should be like "template x.y.v1:1" or similar.
-	// The template ID appears in the "Where" field.
+	// Line number format should include ":1" or similar (line 1 of the markdown file).
+	// The format is "sample.md:1: blocked terms: scam"
+	if !contains(out, ":1") && !contains(out, ":2") {
+		t.Logf("output contains: %s", out) // debug
+		t.Fatalf("expected line number in output (e.g. ':1' or ':2'), got: %s", out)
+	}
 }
 
 func TestWordlintMissingPathFails(t *testing.T) {
