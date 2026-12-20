@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -21,10 +22,12 @@ func runWordlint(t *testing.T, args ...string) (string, int) {
 	exitCode := 0
 	if err != nil {
 		exitCode = 1
-		// Try to get the actual exit code from the process error
 		if exitErr := err.(*exec.ExitError); exitErr != nil {
-			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok {
-				exitCode = ws.ExitStatus()
+			// exec.ExitError on Windows has the exit code in the process state
+			if p := exitErr.ProcessState; p != nil {
+				if code, ok := p.ExitCode(); ok {
+					exitCode = code
+				}
 			}
 		}
 	}
