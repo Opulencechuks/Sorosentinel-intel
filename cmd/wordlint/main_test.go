@@ -2,159 +2,129 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
-// runWordlint runs `go run ./cmd/wordlint` with the given arguments.
-// It returns the stdout+stderr output and the exit code.
-func runWordlint(t *testing.T, args ...string) (string, int) {
+// buildWordlint compiles the command once per test binary run.
+func buildWordlint(t *testing.T) string {
 	t.Helper()
-	cmd := exec.Command("go", "run", "./cmd/wordlint", args...)
+	bin := filepath.Join(t.TempDir(), "wordlint")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	cmd := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build wordlint: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// runWordlint runs the built binary and returns combined output and exit code.
+func runWordlint(t *testing.T, bin string, args ...string) (string, int) {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	output := stdout.String() + stderr.String()
-	exitCode := 0
-	if err != nil {
-		exitCode = 1
-		if exitErr := err.(*exec.ExitError); exitErr != nil {
-			// exec.ExitError on Windows has the exit code in the process state
-			if p := exitErr.ProcessState; p != nil {
-				if code, ok := p.ExitCode(); ok {
-					exitCode = code
-				}
-			}
-		}
+	out := stdout.String() + stderr.String()
+	if err == nil {
+		return out, 0
 	}
-	return output, exitCode
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return out, exitErr.ExitCode()
+	}
+	t.Fatalf("run wordlint: %v", err)
+	return out, -1
 }
 
-func TestWordlintCleanFileExitsZero(t *testing.T) {
-	// Create a temp directory with a clean wording registry.
-	// We need blocklist.yaml, attribution/, and templates/.
-	tmpDir := t.TempDir()
-
-	// Write a minimal blocklist with no blocked terms.
-	blocklist := `# Blocklist (clean)
-terms: []`
-	if err := os.WriteFile(filepath.Join(tmpDir, "blocklist.yaml"), []byte(blocklist), 0644); err != nil {
-		t.Fatal(err)
+// writeRegistry writes a minimal valid wording registry under dir. The
+// template text is safe unless blocked is set, in which case it contains a
+// blocklisted term.
+func writeRegistry(t *testing.T, dir string, blocked bool) {
+	t.Helper()
+	write := func(rel, body string) {
+		t.Helper()
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	// Write a minimal attribution.
-	attr := `id: a_v1
-status: counsel_approved
-text: {method} {as_of}. This is an indicator, not a determination of intent or wrongdoing. {methodology_url} {review_url}
-`
-	if err := os.WriteFile(filepath.Join(tmpDir, "attribution", "a_v1.yaml"), []byte(attr), 0644); err != nil {
-		t.Fatal(err)
+	write("blocklist.yaml", "terms:\n  - scam\n")
+	write("attribution/standard_v1.yaml", `id: standard_v1
+status: draft
+text: >-
+  Method: {method}, ruleset {ruleset_version}. Observed {as_of}.
+  This is an indicator, not a determination of intent or wrongdoing.
+  Methodology: {methodology_url}. Request a review: {review_url}.
+`)
+	text := "This asset uses the same code as {known_asset} but a different issuer account. Observed {as_of}."
+	if blocked {
+		text = "This asset is a scam. Observed {as_of}."
 	}
-
-	// Write a clean template.
-	tmpl := `id: x.y.v1
-status: counsel_approved
-text: Asset {asset} observed {as_of}.
+	write("templates/en/asset.lookalike.v1.yaml", `id: asset.lookalike.v1
+applies_to:
+  entity_type: asset
+signal_levels: [caution]
+text: "`+text+`"
 slots:
-  asset: asset_key
-attribution: a_v1
-`
-	if err := os.WriteFile(filepath.Join(tmpDir, "templates", "x.y.v1.yaml"), []byte(tmpl), 0644); err != nil {
-		t.Fatal(err)
-	}
+  known_asset: asset_key
+attribution: standard_v1
+status: draft
+`)
+}
 
-	out, exit := runWordlint(t, "-dir", tmpDir)
-	if exit != 0 {
-		t.Fatalf("wordlint -dir clean-dir exited %d; output: %s", exit, out)
+func TestWordlintCleanRegistryExitsZero(t *testing.T) {
+	dir := t.TempDir()
+	writeRegistry(t, dir, false)
+	out, code := runWordlint(t, buildWordlint(t), "-dir", dir)
+	if code != 0 {
+		t.Fatalf("wordlint on a clean registry exited %d; output: %s", code, out)
 	}
-	if !contains(out, "wordlint: ok") {
+	if !strings.Contains(out, "wordlint: ok") {
 		t.Fatalf("expected 'wordlint: ok' in output, got: %s", out)
 	}
 }
 
 func TestWordlintBlockedTermFailsWithLineNumber(t *testing.T) {
-	// Create a temp directory with a blocklist containing a blocked term,
-	// and a template/text that includes that term.
-	// This test uses -docs to verify line number output in stderr.
-	tmpDir := t.TempDir()
-
-	// Write a blocklist with "scam" as a blocked term.
-	blocklist := `# Blocklist
-terms:
-  - scam`
-	if err := os.WriteFile(filepath.Join(tmpDir, "blocklist.yaml"), []byte(blocklist), 0644); err != nil {
+	dir := t.TempDir()
+	writeRegistry(t, dir, true)
+	docs := filepath.Join(dir, "docs")
+	if err := os.MkdirAll(docs, 0o755); err != nil {
 		t.Fatal(err)
 	}
-
-	// Write a minimal attribution.
-	attr := `id: a_v1
-status: counsel_approved
-text: {method} {as_of}. This is an indicator, not a determination of intent or wrongdoing. {methodology_url} {review_url}
-`
-	if err := os.WriteFile(filepath.Join(tmpDir, "attribution", "a_v1.yaml"), []byte(attr), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(docs, "sample.md"), []byte("Title\nThis is a scam.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
-	// Write a template with "scam" in the text.
-	tmpl := `id: x.y.v1
-status: counsel_approved
-text: This scam observed {as_of}.
-slots:
-  asset: asset_key
-attribution: a_v1
-`
-	if err := os.WriteFile(filepath.Join(tmpDir, "templates", "x.y.v1.yaml"), []byte(tmpl), 0644); err != nil {
-		t.Fatal(err)
+	out, code := runWordlint(t, buildWordlint(t), "-dir", dir, "-docs", docs)
+	if code == 0 {
+		t.Fatalf("wordlint on a blocked registry exited 0; output: %s", out)
 	}
-
-	// Also create a markdown doc with the blocked term in it.
-	mdDir := filepath.Join(tmpDir, "docs")
-	os.MkdirAll(mdDir, 0755)
-	mdFile := filepath.Join(mdDir, "sample.md")
-	if err := os.WriteFile(mdFile, []byte("Title\nThis scam observed {as_of}.\n"), 0644); err != nil {
-		t.Fatal(err)
+	if !strings.Contains(out, "blocked terms: scam") {
+		t.Fatalf("expected 'blocked terms: scam' in output, got: %s", out)
 	}
-
-	out, exit := runWordlint(t, "-dir", tmpDir, "-docs", mdDir)
-	if exit == 0 {
-		t.Fatalf("wordlint -dir blocked-dir -docs exited 0; expected non-zero; output: %s", out)
-	}
-	// The output should mention "blocked terms" and include a line number.
-	if !contains(out, "blocked terms") {
-		t.Fatalf("expected 'blocked terms' in output, got: %s", out)
-	}
-	// Line number format should include ":1" or similar (line 1 of the markdown file).
-	// The format is "sample.md:1: blocked terms: scam"
-	if !contains(out, ":1") && !contains(out, ":2") {
-		t.Logf("output contains: %s", out) // debug
-		t.Fatalf("expected line number in output (e.g. ':1' or ':2'), got: %s", out)
+	if !strings.Contains(out, "sample.md:2:") {
+		t.Fatalf("expected blocked term reported at sample.md:2, got: %s", out)
 	}
 }
 
 func TestWordlintMissingPathFails(t *testing.T) {
-	// wordlint with a non-existent -dir should fail.
-	out, exit := runWordlint(t, "-dir", "/nonexistent/path/that/does/not/exist")
-	if exit == 0 {
-		t.Fatalf("wordlint -dir nonexistent exited 0; expected non-zero")
+	out, code := runWordlint(t, buildWordlint(t), "-dir", filepath.Join(t.TempDir(), "does-not-exist"))
+	if code == 0 {
+		t.Fatalf("wordlint on a missing -dir exited 0; output: %s", out)
 	}
-	if !contains(out, "wordlint:") {
+	if !strings.Contains(out, "wordlint:") {
 		t.Fatalf("expected 'wordlint:' error message, got: %s", out)
 	}
-}
-
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && containsStr(s, substr)
-}
-
-func containsStr(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
 }
