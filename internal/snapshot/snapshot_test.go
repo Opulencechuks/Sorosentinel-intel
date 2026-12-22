@@ -2,6 +2,7 @@ package snapshot
 
 import (
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -203,7 +204,7 @@ func TestSnapshotDualKeyRotation(t *testing.T) {
 	}
 
 	// Create a snapshot signed by an unpinned key C
-	pubC, privC, err := ed25519.GenerateKey(rand.Reader)
+	_, privC, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
