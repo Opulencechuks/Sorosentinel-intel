@@ -67,6 +67,7 @@ func run(ctx context.Context, args []string, stderr io.Writer, cp ingest.Checkpo
 	}
 	in, err := ingest.New(ingest.Config{
 		Network: n, StartLedger: uint32(*start), PageSize: uint32(size), PollInterval: *poll,
+		Logger: log,
 	}, src, cp, sink)
 	if err != nil {
 		log.Error("ingest: bad config", "err", err)

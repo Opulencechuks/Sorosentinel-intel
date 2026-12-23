@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -320,6 +321,70 @@ func BenchmarkSnapshotVerify100k(b *testing.B) {
 	}
 }
 
+// TestSnapshotMaxEntryCap pins the entry cap (issue #224): a snapshot
+// claiming more than MaxEntries entries is refused before any entry is
+// examined, on both the build and verify paths, so a hostile snapshot
+// cannot force unbounded parsing work. The cap also bounds the JSON
+// document size: each entry serializes to a fixed-width quoted hash.
+func TestSnapshotMaxEntryCap(t *testing.T) {
+	v, key := loadVector(t)
+	signer, err := NewEd25519Signer(v.Snapshot.KeyID, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _ := hex.DecodeString(v.PublicKeyHex)
+
+	// One entry over the cap. Entries are deliberately invalid hex: the
+	// cap must trip before entry validation, proving the refusal does
+	// not depend on scanning the entries first.
+	over := v.Snapshot
+	over.Entries = make([]string, MaxEntries+1)
+	for i := range over.Entries {
+		over.Entries[i] = "not-hex"
+	}
+	if _, err := Payload(over); err == nil || !strings.Contains(err.Error(), "too many entries") {
+		t.Errorf("Payload over cap: err = %v, want too many entries", err)
+	}
+	if err := Verify(over, pub); err == nil {
+		t.Error("Verify accepted a snapshot over the entry cap")
+	}
+
+	// The build path refuses the same overflow before canonicalizing.
+	in := Input{
+		Network:        entity.Public,
+		Version:        1,
+		GeneratedAt:    time.Date(2026, 10, 27, 0, 0, 0, 0, time.UTC),
+		RulesetVersion: v.Snapshot.RulesetVersion,
+		Entities:       make([]Entity, MaxEntries+1),
+	}
+	if _, err := Build(in, signer); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("Build over cap: err = %v, want more than %d entities", err, MaxEntries)
+	}
+
+	// Exactly at the cap is not refused for size: it fails later, on
+	// entry validation, which proves the boundary is inclusive.
+	atCap := v.Snapshot
+	atCap.Entries = make([]string, MaxEntries)
+	for i := range atCap.Entries {
+		atCap.Entries[i] = "not-hex"
+	}
+	if _, err := Payload(atCap); err == nil || strings.Contains(err.Error(), "too many entries") {
+		t.Errorf("Payload at cap: err = %v, want entry validation, not the cap", err)
+	}
+
+	// Byte bound: a capped snapshot's JSON stays within the size the
+	// entry cap implies (32 hex chars + quotes + comma per entry, plus
+	// a fixed header), so the cap is also a document-size limit.
+	raw, err := json.Marshal(over)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const perEntry = len(`"00000000000000000000000000000000",`)
+	if bound := (MaxEntries+1)*perEntry + 1024; len(raw) > bound {
+		t.Errorf("snapshot JSON is %d bytes, over the %d implied by the entry cap", len(raw), bound)
+	}
+}
+
 // TestWorkerZeroEntrySnapshot covers a fresh deployment with nothing flagged
 // (intel #232): the worker still has to publish a signed snapshot every tick
 // so Guard clients see fresh data rather than a stale one.
@@ -399,6 +464,90 @@ func TestWorkerZeroEntrySnapshot(t *testing.T) {
 			}
 		}
 		prev = s
+	}
+}
+
+// A snapshot is a public file, so it must carry only 128-bit hashes. This builds
+// one from an account, an asset, a contract, a wasm hash and a domain, then
+// searches the marshaled bytes for each plaintext key, for every part of it a
+// reader could recognize, and for anything shaped like an identifier.
+func TestSnapshotContainsNoPlaintextEntities(t *testing.T) {
+	_, key := loadVector(t)
+	signer, err := NewEd25519Signer("test-key-1", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		account  = "GBQHXYDEJD6NEIUQ5NYDBVNTRCACJXMLO32JUQHBGO524NMVYOMIN5CP"
+		issuer   = "GDJKSVEXOASOLE2NXQ5GPLPDQ2TQ4PXFSKJP7XCTCPA72QWVFGHP3DNR"
+		contract = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+		wasm     = "3d49aa43e2b04e1007a78f6bf7aeb2b7ac1b5c608b85a3a221bed6d7d8cafd34"
+		domain   = "login.lookalike-example.org"
+	)
+	in := Input{
+		Network: entity.Public, Version: 7, GeneratedAt: time.Unix(1_700_000_000, 0), RulesetVersion: "2026.10.1",
+		Entities: []Entity{
+			{entity.Account, account},
+			{entity.Asset, "USDC:" + issuer},
+			{entity.Contract, contract},
+			{entity.WasmHash, wasm},
+			{entity.Domain, domain},
+		},
+	}
+	s, err := Build(in, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Entries) != len(in.Entities) {
+		t.Fatalf("built %d entries for %d entities", len(s.Entries), len(in.Entities))
+	}
+
+	compact, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indented, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := Payload(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	needles := []string{
+		account, issuer, contract, wasm, domain,
+		"USDC", "lookalike-example", "login.", ".org",
+		account[:12], issuer[:12], contract[:12], wasm[:12],
+	}
+	for _, out := range []struct {
+		name string
+		b    []byte
+	}{{"compact JSON", compact}, {"indented JSON", indented}, {"signed payload", payload}} {
+		text := strings.ToLower(string(out.b))
+		for _, n := range needles {
+			if strings.Contains(text, strings.ToLower(n)) {
+				t.Errorf("%s contains %q", out.name, n)
+			}
+		}
+	}
+
+	// Anything shaped like an account, a contract or a hostname is a leak, whatever
+	// the fixture above happened to use.
+	for _, shape := range []*regexp.Regexp{
+		regexp.MustCompile(`[GC][A-Z2-7]{55}`),
+		regexp.MustCompile(`[A-Za-z0-9-]+\.[A-Za-z]{2,}`),
+	} {
+		if m := shape.Find(compact); m != nil {
+			t.Errorf("JSON contains %q, which looks like a plaintext identifier", m)
+		}
+	}
+
+	// What it does hold is exactly the hashes of the canonical keys.
+	for i, e := range s.Entries {
+		if !entryRe.MatchString(e) {
+			t.Errorf("entry %d = %q, want 32 lowercase hex characters", i, e)
+		}
 	}
 }
 

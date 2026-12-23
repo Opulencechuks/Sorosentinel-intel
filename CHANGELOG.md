@@ -4,6 +4,7 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 
 ## [Unreleased]
 
+- Tests: the committed `deploy/monitoring` files must match the generator byte for byte (`TestMonitoringConfigsInSync`, #228); a snapshot holds no plaintext account, asset, contract or domain (#229); snapshot files are replaced atomically, now through `snapshot.WriteFileAtomic` (moved from `internal/pipeline`, behavior unchanged apart from skipping the directory sync on Windows), with a concurrent-reader test (#230); and the demo tools refuse any network but testnet (#231).
 - Docker build context: `.dockerignore` now drops `.env*` and `*.pem` files at any depth, not only at the repo root; `deploy/docker` tests check every image runs as a non-root `USER`, pins its base images by digest and copies no secrets (#235).
 - Monitoring: `SNAPSHOT_AGE_HALF_MAX_AGE` pages when no snapshot has been published for half of the Guard clients' max age (1800 s at the 3600 s default), with its runbook section and regenerated `deploy/monitoring/` files (BUILD_PLAN_SOLID S1, #233).
 - `scripts/upgrade-p30.sh --dry-run`: prints the cooldown state and each step the Protocol 30 upgrade would run, executes none, changes no file and exits 0 (also before the cooldown has elapsed); unknown arguments exit 2; `--help` added. Documented in `docs/runbooks/protocol-upgrade.md` (#196).
